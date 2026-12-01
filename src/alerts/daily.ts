@@ -2,6 +2,7 @@ import type { Config } from "../config";
 import type { Ledger, PositionRow } from "../ledger";
 import { clean } from "./discord";
 import { sol, signedPct } from "./messages";
+import { walletBaseline } from "../wallet";
 
 const DAY = 86_400_000;
 const LAUNCH_TIME = new Set(["QUOTE_SOL", "MAYHEM_MODE", "EARLY_NO_TRACTION"]);
@@ -32,9 +33,8 @@ export function buildDailyReport(ledger: Ledger, cfg: Config, day: string, equit
   if (!trades.length && !counts.length) return `${title}\nThe bot was not running that day, so there is nothing to report.`;
 
   const lines = [title];
-  lines.push(
-    `Ran about ${(minutes / 60).toFixed(1)}h. Equity now ${sol(equityNow)} (${signedPct(equityNow / cfg.wallet.startingSol - 1)} since the ${cfg.wallet.startingSol} SOL start).`,
-  );
+  const base = walletBaseline(ledger, cfg.wallet.startingSol);
+  lines.push(`Ran about ${(minutes / 60).toFixed(1)}h. Equity now ${sol(equityNow)} (${signedPct(equityNow / base.sol - 1)} since ${base.since}).`);
   const peak = ledger.getPeakEquity();
   if (peak) {
     lines.push(

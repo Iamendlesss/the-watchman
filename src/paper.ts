@@ -7,6 +7,8 @@ import type { Fill, Ledger, PositionRow } from "./ledger";
 import { runScan, type PassContext, type TickContext } from "./scan";
 import type { LaunchTracker, TokenState } from "./scanner/tracker";
 import { drawdownBreached, drawdownFloorSol, drawdownHaltReason } from "./risk";
+import type { PaperStatus } from "./status";
+import { walletBaseline } from "./wallet";
 import { decideExit } from "./strategy/exits";
 
 const sol = (n: number) => `${n >= 0 ? "" : "-"}${Math.abs(n).toFixed(4)}`;
@@ -62,10 +64,14 @@ export class PaperTrader {
     return m;
   }
 
-  /** Positions left open by an earlier run cannot be priced any more, so they are closed at their last saved price minus a haircut. */
-  closeOrphans(now: number): number {
+  /**
+   * Positions left open by an earlier run cannot be priced any more, so they are closed at their last saved price
+   * minus a haircut. With `onlyId`, just that one position is closed (a coin the bot lost track of mid-run).
+   */
+  closeOrphans(now: number, onlyId?: number, reason = "closed on restart (price unknown)"): number {
     let n = 0;
     for (const pos of this.ledger.getOpenPositions()) {
+      if (onlyId !== undefined && pos.id !== onlyId) continue;
       const price = (pos.last_price_sol ?? pos.entry_price_sol) * (1 - this.cfg.paper.restartHaircutPct);
       const f = this.cfg.fees;
       const fill: Fill = {
@@ -77,7 +83,7 @@ export class PaperTrader {
         rentSol: -f.ataRentSol,
         slippagePct: this.cfg.paper.restartHaircutPct,
       };
-      this.ledger.recordSell(pos.id, now, fill, "closed on restart (price unknown)");
+      this.ledger.recordSell(pos.id, now, fill, reason);
       n++;
     }
     this.stats.restartCloses += n;
@@ -184,8 +190,9 @@ export class PaperTrader {
   }
 
   private closeOrphan(pos: PositionRow, ctx: TickContext): void {
-    // The coin's state is gone (it should never be); close at the last price with the restart haircut rather than hold blind.
-    this.closeOrphans(ctx.now);
+    // The coin's state is gone (it should never be). Close this position only, at its last price with the restart
+    // haircut, rather than hold it blind. The other open positions are still tracked and keep their exits.
+    this.closeOrphans(ctx.now, pos.id, "lost track of the coin (price unknown)");
     this.log(`[${clock()}] EXIT    $${pos.symbol}  lost track of the coin; closed at last saved price`);
   }
 
@@ -200,12 +207,38 @@ export class PaperTrader {
     const s = this.ledger.summary();
     const peak = this.ledger.getPeakEquity();
     const halt = this.ledger.getHalt();
+    const topUps = this.ledger.topUpsSol();
     return (
-      `paper: equity ${sol(eq)} SOL (start ${sol(this.cfg.wallet.startingSol)}), open ${s.openPositions}, closed ${s.closedPositions} ` +
+      `paper: equity ${sol(eq)} SOL (start ${sol(this.cfg.wallet.startingSol)}${topUps > 0 ? `, topped up ${sol(topUps)}` : ""}), ` +
+      `open ${s.openPositions}, closed ${s.closedPositions} ` +
       `(${s.wins}W/${s.losses}L), realized ${sol(s.realizedPnlSol)} SOL` +
       (peak ? `, floor ${sol(drawdownFloorSol(peak.peakSol, this.cfg))} SOL` : "") +
       (halt ? `, HALTED (${halt.reason.split(":")[0]})` : "")
     );
+  }
+
+  /** The paper numbers the Mac app shows (written to status.json by the scan). */
+  statusData(): PaperStatus {
+    const s = this.ledger.summary();
+    const base = walletBaseline(this.ledger, this.cfg.wallet.startingSol);
+    const peak = this.ledger.getPeakEquity();
+    return {
+      equitySol: this.equityNow(),
+      startingSol: this.cfg.wallet.startingSol,
+      topUpsSol: this.ledger.topUpsSol(),
+      baselineSol: base.sol,
+      baselineSince: base.since,
+      openPositions: s.openPositions,
+      closed: s.closedPositions,
+      wins: s.wins,
+      losses: s.losses,
+      realizedPnlSol: s.realizedPnlSol,
+      floorSol: peak ? drawdownFloorSol(peak.peakSol, this.cfg) : null,
+      peakSol: peak?.peakSol ?? null,
+      halt: this.ledger.getHalt()?.reason ?? null,
+      enteredThisRun: this.stats.entered,
+      exitsThisRun: this.stats.exits,
+    };
   }
 
   printSummary(): void {
@@ -243,7 +276,9 @@ export async function runPaper(
   const trader = new PaperTrader(cfg, ledger, new PaperExecutor(cfg), undefined, alerts);
   const orphans = trader.closeOrphans(startedAt);
   console.log(
-    `Paper trading (no real money, no keys). Wallet ${sol(cfg.wallet.startingSol)} SOL, ${(cfg.sizing.positionPct * 100).toFixed(0)}% per position, ` +
+    `Paper trading (no real money, no keys). Wallet ${sol(cfg.wallet.startingSol)} SOL` +
+      (ledger.topUpsSol() > 0 ? ` plus ${sol(ledger.topUpsSol())} SOL of top-ups` : "") +
+      `, ${(cfg.sizing.positionPct * 100).toFixed(0)}% per position, ` +
       `max ${cfg.sizing.maxOpenPositions} open, daily loss halt ${(cfg.risk.dailyLossHaltPct * 100).toFixed(0)}%.`,
   );
   if (orphans) console.log(`Closed ${orphans} position(s) left open by an earlier run, at the last saved price minus ${(cfg.paper.restartHaircutPct * 100).toFixed(0)}%.`);
@@ -262,7 +297,7 @@ export async function runPaper(
   alerts.started(equity, orphans, peak, halt?.reason ?? null);
   const code = await runScan(
     cfg,
-    { minutes: opts.minutes, debug: opts.debug, ledger },
+    { minutes: opts.minutes, debug: opts.debug, ledger, kind: "paper" },
     {
       onPass: (c) => trader.onPass(c),
       onTick: (c) => {
@@ -271,6 +306,7 @@ export async function runPaper(
       },
       onStreamChange: (down) => alerts.streamChange(down, Date.now()),
       status: () => trader.statusLine(),
+      statusData: () => trader.statusData(),
       onEnd: () => trader.printSummary(),
     },
   );

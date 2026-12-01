@@ -135,6 +135,26 @@ describe("scan credit budget and custom stream", () => {
     expect(out).not.toMatch(/\[Helius\] subscribed/);
   }, 15_000);
 
+  it("keeps running when the status numbers can't be read, and says so once", async () => {
+    const srv = bulkyServer();
+    process.env.STREAM_WS_URL = srv.url;
+    process.env.HELIUS_API_KEY = "k";
+    const dbPath = tmpDb();
+    const cfg = parseConfig({ scanner: { heliusRpcBase: "http://127.0.0.1:1" }, paths: { dbPath, stopFile: "STOP" } });
+    const lines = capture();
+    const code = await runScan(cfg, { minutes: 0.08, debug: false }, {
+      statusData: () => {
+        throw new Error("database is locked");
+      },
+    });
+    const out = lines.join("\n");
+    expect(code).toBe(0);
+    expect(out).toMatch(/=== Scan report ===/); // the run reached its normal end
+    expect(out.match(/status file not updated \(database is locked\); the bot keeps running/g)).toHaveLength(1);
+    const status = JSON.parse(fs.readFileSync(path.join(path.dirname(dbPath), "status.json"), "utf8")) as { state: string };
+    expect(status.state).toBe("stopped"); // the app still learns that the run ended
+  }, 15_000);
+
   it("ends the run cleanly when the Terminal window is closed (SIGHUP), and leaves no signal listeners behind", async () => {
     const srv = bulkyServer();
     process.env.STREAM_WS_URL = srv.url;

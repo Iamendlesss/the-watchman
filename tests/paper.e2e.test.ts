@@ -8,6 +8,7 @@ import { parseConfig } from "../src/config";
 import { Ledger } from "../src/ledger";
 import { runPaper } from "../src/paper";
 import { PUMP_MINT_AUTHORITY } from "../src/scanner/pda";
+import { readStatus, statusFilePath } from "../src/status";
 import { CURVE_TOKENS, SUPPLY, eventData, pk, pumpLogs } from "./helpers";
 
 const servers: Array<{ close: () => void }> = [];
@@ -19,6 +20,14 @@ afterEach(() => {
   if (saved.stream === undefined) delete process.env.STREAM_WS_URL;
   else process.env.STREAM_WS_URL = saved.stream;
 });
+
+/** Every key path in a JSON value ("scan.launches", "settings[].label"), to compare shapes rather than values. */
+const keyPaths = (v: unknown, prefix = ""): string[] => {
+  if (Array.isArray(v)) return v.length ? keyPaths(v[0], `${prefix}[]`) : [`${prefix}[]`];
+  if (v && typeof v === "object")
+    return Object.entries(v).flatMap(([k, x]) => [`${prefix}${prefix ? "." : ""}${k}`, ...keyPaths(x, `${prefix}${prefix ? "." : ""}${k}`)]).sort();
+  return [];
+};
 
 const VT = 1_000_000_000_000_000n;
 const vSol = (price: number) => BigInt(Math.round(price * 1e18));
@@ -118,6 +127,18 @@ describe("paper trading end to end (mock pump.fun stream)", () => {
     expect(ledger.cashSol(3.75)).toBeCloseTo(3.75 + pos[0]!.realized_pnl_sol, 9);
     expect(ledger.getOpenPositions()).toHaveLength(0);
     expect(unsubscribed.length).toBe(1); // the coin's stream was cancelled once the position closed
+
+    // The Mac app reads status.json next to the ledger: it says the run stopped, with this run's numbers.
+    const status = readStatus(statusFilePath(dbPath))!;
+    expect(status).toMatchObject({ version: 1, kind: "paper", state: "stopped", pid: process.pid, mode: "paper", stopFilePresent: false });
+    expect(status.paper).toMatchObject({ closed: 1, wins: 1, openPositions: 0, enteredThisRun: 1, exitsThisRun: 1, halt: null, startingSol: 3.75 });
+    expect(status.paper!.equitySol).toBeCloseTo(3.75 + pos[0]!.realized_pnl_sol, 9);
+    expect(status.scan).toMatchObject({ launches: 1, judged: 1, passed: 1, connections: 1 });
+    expect(status.stoppedAt!).toBeGreaterThanOrEqual(status.startedAt);
+    expect(JSON.stringify(status)).not.toMatch(/127\.0\.0\.1|api-key|wss?:\/\/|https?:\/\//);
+    // The app decodes this shape (app/Tests/WatchmanCoreTests/Fixtures/status-sample.json): the keys must match exactly.
+    const sample = JSON.parse(fs.readFileSync("app/Tests/WatchmanCoreTests/Fixtures/status-sample.json", "utf8")) as unknown;
+    expect(keyPaths(status)).toEqual(keyPaths(sample));
     ledger.close();
   }, 25_000);
 });
