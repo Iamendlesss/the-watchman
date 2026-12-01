@@ -5,6 +5,7 @@ import type { Snapshot } from "../scanner/tracker";
 import { buildDailyReport } from "./daily";
 import type { Delivered } from "./discord";
 import * as m from "./messages";
+import { walletBaseline } from "../wallet";
 
 export interface Sender {
   readonly enabled: boolean;
@@ -60,8 +61,13 @@ export class PaperAlerts implements TradeAlerts {
     return this.out.enabled;
   }
 
+  /** What equity is measured against: the start, or the latest paper top-up. */
+  private base() {
+    return walletBaseline(this.ledger, this.cfg.wallet.startingSol);
+  }
+
   started(equity: number, orphansClosed: number, peak: number, halt: string | null): void {
-    this.out.send(m.started(this.cfg, equity, orphansClosed, peak, halt));
+    this.out.send(m.started(this.cfg, equity, orphansClosed, peak, halt, this.base()));
   }
 
   floorHit(equity: number, peak: number, now: number): void {
@@ -70,7 +76,7 @@ export class PaperAlerts implements TradeAlerts {
   }
 
   stopped(now: number, opened: number, closed: number, equity: number): void {
-    this.out.send(m.stopped({ ranMs: now - this.startedAt, opened, closed, equity, startingSol: this.cfg.wallet.startingSol }));
+    this.out.send(m.stopped({ ranMs: now - this.startedAt, opened, closed, equity, base: this.base() }));
   }
 
   opened(pos: PositionRow, snap: Snapshot): void {
@@ -161,7 +167,7 @@ export class PaperAlerts implements TradeAlerts {
       opened: this.ledger.countOpenedBetween(this.lastHeartbeat, now),
       closed: this.ledger.closedBetween(this.lastHeartbeat, now).length,
       equity,
-      startingSol: this.cfg.wallet.startingSol,
+      base: this.base(),
     });
   }
 }

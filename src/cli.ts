@@ -8,6 +8,9 @@ import { tryOpen, stopFileExists, buildRiskInputs, resumeTrading, utcDay } from 
 import { drawdownFloorSol } from "./risk";
 import { runScan } from "./scan";
 import { runPaper } from "./paper";
+import { acquireRunLock } from "./status";
+import { topUp, walletBaseline } from "./wallet";
+import { connectLiveWallet, disconnectLiveWallet, fetchWalletBalance, readLiveWallet, shortAddress } from "./live-wallet";
 import { analyzeEntries } from "./analyze";
 import { DiscordNotifier } from "./alerts/discord";
 import { buildDailyReport } from "./alerts/daily";
@@ -66,6 +69,11 @@ function printReport(ledger: Ledger, cfg: Config, title: string): void {
   console.log(`\n=== ${title} ===`);
   console.log(`Mode:              ${cfg.mode}`);
   console.log(`Starting equity:   ${sol(cfg.wallet.startingSol)}`);
+  const topUps = ledger.topUpsSol();
+  if (topUps > 0) {
+    const base = walletBaseline(ledger, cfg.wallet.startingSol);
+    console.log(`Top-ups:           ${sol(topUps)} in all, the latest being ${base.since}`);
+  }
   console.log(`Equity now:        ${sol(equity)} (open positions valued at entry price)`);
   console.log(`Open / closed:     ${s.openPositions} / ${s.closedPositions}`);
   if (s.closedPositions > 0) {
@@ -307,7 +315,16 @@ async function scanCommand(args: string[]): Promise<number> {
     console.error("Usage: npm run scan -- --minutes 15 [--debug]");
     return 1;
   }
-  return runScan(cfg, { minutes, debug: args.includes("--debug") });
+  const lock = acquireRunLock(cfg.paths.dbPath, "scan");
+  if (!lock.ok) {
+    console.error(lock.message);
+    return 1;
+  }
+  try {
+    return await runScan(cfg, { minutes, debug: args.includes("--debug") });
+  } finally {
+    lock.release();
+  }
 }
 
 async function paperCommand(args: string[]): Promise<number> {
@@ -318,11 +335,18 @@ async function paperCommand(args: string[]): Promise<number> {
     console.error("Usage: npm run paper [-- --minutes 60] [--debug]   (no --minutes runs until Ctrl+C)");
     return 1;
   }
+  // Taken before the ledger is touched: a second run would otherwise close this one's open positions on start.
+  const lock = acquireRunLock(cfg.paths.dbPath, "paper");
+  if (!lock.ok) {
+    console.error(lock.message);
+    return 1;
+  }
   const ledger = openLedger(cfg);
   try {
     return await runPaper(cfg, { minutes, debug: args.includes("--debug") }, ledger);
   } finally {
     ledger.close();
+    lock.release();
   }
 }
 
@@ -369,7 +393,105 @@ async function dailyReport(args: string[]): Promise<number> {
   return notifier.sent === 1 ? 0 : 1;
 }
 
+/**
+ * Starts a new paper session between runs: `npm run top-up -- --to 5` sets the wallet to 5 SOL (adding or taking
+ * off SOL); `--amount 1.5` adds 1.5 SOL. The trade history is kept.
+ */
+function topUpCommand(args: string[]): number {
+  const cfg = loadConfig();
+  const value = (flag: string) => {
+    const i = args.indexOf(flag);
+    return i >= 0 ? Number(args[i + 1]) : undefined;
+  };
+  const to = value("--to"), amount = value("--amount");
+  if ((to === undefined) === (amount === undefined)) {
+    console.error("Usage: npm run top-up -- --to 5   (or --amount 1.5). Sets or adds to the paper wallet; trade history is kept.");
+    return 1;
+  }
+  // Between sessions only: the lock is refused while a bot run is using the ledger.
+  const lock = acquireRunLock(cfg.paths.dbPath, "scan");
+  if (!lock.ok) {
+    console.error(`${lock.message} Top up between sessions, not during one.`);
+    return 1;
+  }
+  const ledger = openLedger(cfg);
+  try {
+    const r = topUp(ledger, cfg, { to, amount }, Date.now());
+    if (!r.ok) {
+      console.error(r.message);
+      return 1;
+    }
+    console.log(
+      r.amountSol > 0
+        ? `New session: added ${sol(r.amountSol)} to the paper wallet, equity ${sol(r.equityBeforeSol)} -> ${sol(r.equityAfterSol)}.`
+        : `New session: took ${sol(-r.amountSol)} off the paper wallet, equity ${sol(r.equityBeforeSol)} -> ${sol(r.equityAfterSol)}.`,
+    );
+    console.log(`The trade history is unchanged. The high-water mark restarts at ${sol(r.equityAfterSol)}, so the drawdown floor is ${sol(r.floorSol)}.`);
+    console.log(`Positions are ${(cfg.sizing.positionPct * 100).toFixed(0)}% of equity, so the next ones are about ${sol(r.equityAfterSol * cfg.sizing.positionPct)} each.`);
+    const halt = ledger.getHalt();
+    if (halt) console.log(`Trading is still halted (${halt.reason}). Run "npm run resume" to allow new trades.`);
+    return 0;
+  } finally {
+    ledger.close();
+    lock.release();
+  }
+}
+
+/**
+ * The Phantom account for live trading, later. Watch-only: no key is read or stored here.
+ *   npm run wallet                       which account is connected
+ *   npm run wallet -- connect <address>  connect a Phantom account by its public address
+ *   npm run wallet -- disconnect
+ *   npm run wallet -- balance [--json]   its real SOL balance and token count (read-only, via Helius)
+ */
+async function walletCommand(args: string[]): Promise<number> {
+  const cfg = loadConfig();
+  const [sub, arg] = args;
+  if (sub === "connect") {
+    const r = connectLiveWallet(cfg.paths.dbPath, arg ?? "", Date.now());
+    if (!r.ok) {
+      console.error(r.message);
+      return 1;
+    }
+    console.log(`Connected the Phantom account ${shortAddress(r.wallet.address)} (watch-only). It is kept in data/wallet.json, outside git.`);
+    return 0;
+  }
+  if (sub === "disconnect") {
+    console.log(disconnectLiveWallet(cfg.paths.dbPath) ? "Disconnected the Phantom account." : "No Phantom account was connected.");
+    return 0;
+  }
+  const w = readLiveWallet(cfg.paths.dbPath);
+  if (!w) {
+    console.log(args.includes("--json") ? JSON.stringify({ connected: false }) : "No Phantom account connected. Run: npm run wallet -- connect <address>");
+    return 0;
+  }
+  if (sub !== "balance") {
+    console.log(`Phantom account ${shortAddress(w.address)}, connected ${new Date(w.connectedAt).toISOString().slice(0, 10)}. Watch-only.`);
+    return 0;
+  }
+  const heliusKey = (process.env.HELIUS_API_KEY ?? "").trim();
+  if (!heliusKey) {
+    console.error("HELIUS_API_KEY is empty. Fill it in .env first (npm run check-env).");
+    return 1;
+  }
+  try {
+    const b = await fetchWalletBalance(`${cfg.scanner.heliusRpcBase}/?api-key=${heliusKey}`, w.address);
+    const ledger = openLedger(cfg);
+    ledger.addCredits(utcDay(Date.now()), b.rpcCalls); // counted against the daily Helius budget, like every RPC call
+    ledger.close();
+    if (args.includes("--json")) console.log(JSON.stringify({ connected: true, sol: b.sol, tokens: b.tokens, checkedAt: b.checkedAt }));
+    else console.log(`Phantom account ${shortAddress(w.address)}: ${b.sol.toFixed(4)} SOL, ${b.tokens} token(s).`);
+    return 0;
+  } catch (e) {
+    const msg = (e as Error).message.replace(heliusKey, "<key>"); // never print the key
+    console.error(args.includes("--json") ? JSON.stringify({ connected: true, error: msg }) : `Could not read the balance: ${msg}`);
+    return 1;
+  }
+}
+
 const commands: Record<string, (args: string[]) => number | Promise<number>> = {
+  "top-up": topUpCommand,
+  wallet: walletCommand,
   "check-env": checkEnv,
   demo,
   status,
@@ -384,7 +506,7 @@ const commands: Record<string, (args: string[]) => number | Promise<number>> = {
 const cmd = process.argv[2] ?? "";
 const fn = commands[cmd];
 if (!fn) {
-  console.log("Usage: npm run <check-env | demo | status | report | analyze | resume | scan | paper | discord-test | daily-report>");
+  console.log("Usage: npm run <check-env | demo | status | report | analyze | resume | top-up | wallet | scan | paper | discord-test | daily-report>");
   process.exit(cmd ? 1 : 0);
 }
 try {

@@ -325,6 +325,16 @@ export class RedundantLogStream {
     return this.streams.length;
   }
 
+  /** Connections open right now, the backup included. */
+  get openConnections(): number {
+    return this.openCount;
+  }
+
+  /** Whether the Helius backup connection is open right now. */
+  get backupOpenNow(): boolean {
+    return this.backupOpen;
+  }
+
   get activeSubscriptions(): number {
     return this.ids.size;
   }

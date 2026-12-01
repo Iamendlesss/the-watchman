@@ -1,0 +1,29 @@
+name: Mac app
+
+# The Mac app's own tests (Swift Testing). They need macOS, so they run on a Mac runner, and only when the app,
+# the status file it reads, or this workflow changes.
+on:
+  pull_request:
+    paths: ["app/**", "src/status.ts", ".github/workflows/mac-app.yml"]
+  push:
+    branches: [main]
+    paths: ["app/**", "src/status.ts", ".github/workflows/mac-app.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Mac app tests
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash app/test.sh

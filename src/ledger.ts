@@ -60,7 +60,7 @@ export class Ledger {
   readonly db: Database.Database;
 
   constructor(dbPath: string) {
-    if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    if (dbPath !== ":memory:") fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true, mode: 0o700 }); // private: ledger, logs and status
     this.db = new Database(dbPath);
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
@@ -135,6 +135,13 @@ export class Ledger {
         peak_sol REAL NOT NULL,
         set_at INTEGER NOT NULL,
         reset_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS top_ups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        amount_sol REAL NOT NULL,
+        equity_after_sol REAL NOT NULL,
+        note TEXT
       );
     `);
     // Columns added after the first release: older ledgers are upgraded in place.
@@ -374,7 +381,25 @@ export class Ledger {
 
   // ---- money ----
 
-  /** Cash in SOL: starting balance plus every fill's cash effect, including rent deposits. */
+  // ---- paper top-ups (src/wallet.ts): SOL added between sessions; the trade history is untouched ----
+
+  addTopUp(ts: number, amountSol: number, equityAfterSol: number, note: string): void {
+    this.db.prepare("INSERT INTO top_ups (ts, amount_sol, equity_after_sol, note) VALUES (?, ?, ?, ?)").run(ts, amountSol, equityAfterSol, note);
+  }
+
+  /** SOL added by top-ups made after `afterTs` (all of them by default). */
+  topUpsSol(afterTs = -1): number {
+    return (this.db.prepare("SELECT COALESCE(SUM(amount_sol), 0) AS s FROM top_ups WHERE ts > ?").get(afterTs) as { s: number }).s;
+  }
+
+  lastTopUp(): { ts: number; amountSol: number; equityAfterSol: number } | null {
+    const r = this.db.prepare("SELECT ts, amount_sol, equity_after_sol FROM top_ups ORDER BY ts DESC, id DESC LIMIT 1").get() as
+      | { ts: number; amount_sol: number; equity_after_sol: number }
+      | undefined;
+    return r ? { ts: r.ts, amountSol: r.amount_sol, equityAfterSol: r.equity_after_sol } : null;
+  }
+
+  /** Cash in SOL: starting balance, plus top-ups, plus every fill's cash effect, including rent deposits. */
   cashSol(startingSol: number): number {
     const row = this.db
       .prepare(
@@ -383,7 +408,7 @@ export class Ledger {
          ), 0) AS net FROM fills`,
       )
       .get() as { net: number };
-    return startingSol + row.net;
+    return startingSol + this.topUpsSol() + row.net;
   }
 
   /**
@@ -406,13 +431,16 @@ export class Ledger {
     return cash + held + rent.r;
   }
 
-  /** Equity at the start of the given day. The first call each day stores the value; later calls return it. */
+  /**
+   * Equity at the start of the given day. The first call each day stores the value; later calls return it, plus
+   * any top-up made since, so a top-up is never counted as a day's gain (or hides a day's loss).
+   */
   startOfDayEquity(day: string, currentEquitySol: number, ts: number): number {
     this.db
       .prepare("INSERT OR IGNORE INTO day_equity (day, equity_sol, ts) VALUES (?, ?, ?)")
       .run(day, currentEquitySol, ts);
-    return (this.db.prepare("SELECT equity_sol FROM day_equity WHERE day = ?").get(day) as { equity_sol: number })
-      .equity_sol;
+    const row = this.db.prepare("SELECT equity_sol, ts FROM day_equity WHERE day = ?").get(day) as { equity_sol: number; ts: number };
+    return row.equity_sol + this.topUpsSol(row.ts);
   }
 
   // ---- drawdown floor: the high-water mark of equity since the last reset ----

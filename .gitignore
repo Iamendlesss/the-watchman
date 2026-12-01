@@ -7,9 +7,17 @@
 # Runtime files
 node_modules/
 data/
+# The connected Phantom account's address, wherever it might land (it normally lives in data/)
+wallet.json
 STOP
 *.log
 
 # Mac and local tool files
 .DS_Store
 .claude/settings.local.json
+
+# Mac app build output (app/build.sh)
+app/.build/
+app/build/
+# A picture chosen for the app icon stays on this Mac only (it may be someone else's artwork)
+app/icon/*.local.*

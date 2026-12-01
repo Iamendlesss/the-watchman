@@ -241,6 +241,20 @@ describe("paper trader", () => {
     expect(w.ledger.getOpenPositions()).toHaveLength(0);
   });
 
+  it("closes only the position whose coin it lost track of, and keeps managing the others", () => {
+    const w = world();
+    const a = w.launch(1), b = w.launch(2);
+    w.enter(a.mint);
+    w.enter(b.mint);
+    const [pa, pb] = w.ledger.getOpenPositions();
+    w.tracker.release(a.mint); // should never happen: the coin's state is gone
+    w.tick(T0 + 181_000);
+    expect(w.ledger.getPosition(pa!.id)!.status).toBe("closed");
+    expect(w.ledger.getPosition(pa!.id)!.exit_reason).toBe("lost track of the coin (price unknown)");
+    expect(w.ledger.getPosition(pb!.id)!.status).toBe("open"); // untouched
+    expect(w.logs.some((l) => /EXIT .*lost track of the coin/.test(l))).toBe(true);
+  });
+
   it("holds without a price until the coin's first trade arrives", () => {
     const w = world();
     const { mint } = w.launch(1);

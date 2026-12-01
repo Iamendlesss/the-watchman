@@ -9,6 +9,7 @@ import { RedundantLogStream } from "./scanner/ws";
 import { evaluateStreamGate, launchTimeRule } from "./safety/gate";
 import { judge, type Verdict } from "./safety/pipeline";
 import { TokenBucket } from "./safety/rugcheck";
+import { StatusWriter, statusFilePath, type PaperStatus, type ScanStatus } from "./status";
 
 export interface ScanOptions {
   /** Use Infinity to run until Ctrl+C. */
@@ -16,6 +17,8 @@ export interface ScanOptions {
   debug: boolean;
   /** Use an existing ledger. The scan will not close it. */
   ledger?: Ledger;
+  /** What status.json calls this run (the Mac app shows it). Defaults to "scan". */
+  kind?: "scan" | "paper";
 }
 
 export interface PassContext {
@@ -42,6 +45,8 @@ export interface ScanHooks {
   status?: () => string;
   /** The live stream lost its last open connection (true) or got one back (false). */
   onStreamChange?: (allDown: boolean) => void;
+  /** Paper numbers for status.json, read every couple of seconds. */
+  statusData?: () => PaperStatus;
   onEnd?: (ctx: { ledger: Ledger }) => void;
 }
 
@@ -145,6 +150,46 @@ export async function runScan(cfg: Config, opts: ScanOptions, hooks: ScanHooks =
   console.log(
     `Coins with no traction after ${cfg.scanner.earlyCheckSeconds}s are dropped; the rest are judged at ${cfg.scanner.observationSeconds}s.\n`,
   );
+
+  const statusWriter = new StatusWriter(statusFilePath(cfg.paths.dbPath), { kind: opts.kind ?? "scan", cfg, now: Date.now() });
+  const scanStatus = (): ScanStatus => {
+    const u = usage.report();
+    return {
+      launches: stats.launches,
+      skippedAtLaunch: [...stats.skipped.values()].reduce((a, b) => a + b, 0),
+      droppedEarly: stats.earlyCut,
+      judged: stats.judged,
+      passed: stats.passed,
+      streamingCoins: Math.max(0, stream.activeSubscriptions - 1),
+      dataMb: round(u.megabytes, 1),
+      connections: stream.connections,
+      openConnections: stream.openConnections,
+      streamDrops: stream.reconnects,
+      blindSec: Math.round(stream.blindMs / 1000),
+      backupUses: stream.backupUses,
+      backupOpen: stream.backupOpenNow,
+      backupSec: Math.round(stream.backupMs / 1000),
+      backupCredits: Math.round(u.streamCredits),
+      rpcCalls: u.rpcCalls,
+      creditsToday: Math.round(creditsToday()),
+      creditBudget: budget,
+      decodeErrors: decoder.stats.errors,
+    };
+  };
+  // The status file is for the Mac app only. Reading its numbers touches the ledger, and an error there (a busy
+  // database, say) must never escape a timer and stop the bot, so it is reported once and skipped.
+  let statusWarned = false;
+  const writeStatus = (stopped = false) => {
+    try {
+      const parts = { scan: scanStatus(), paper: hooks.statusData?.() ?? null };
+      if (stopped) statusWriter.stopped(Date.now(), parts);
+      else statusWriter.update(Date.now(), parts);
+    } catch (e) {
+      if (!statusWarned) console.log(`[${clock()}] status file not updated (${(e as Error).message}); the bot keeps running`);
+      statusWarned = true;
+      if (stopped) statusWriter.stopped(Date.now()); // still say the run has ended
+    }
+  };
 
   const forget = (mint: string) => {
     stream.unsubscribe(`tok:${mint}`);
@@ -310,6 +355,8 @@ export async function runScan(cfg: Config, opts: ScanOptions, hooks: ScanHooks =
   }, 60_000);
 
   stream.start();
+  writeStatus();
+  const statusFileTimer = setInterval(() => writeStatus(), 2000);
   let budgetHit = false;
   await new Promise<void>((resolve) => {
     // Credit guard: record what this run has used so far, and stop once today's budget is spent.
@@ -340,6 +387,7 @@ export async function runScan(cfg: Config, opts: ScanOptions, hooks: ScanHooks =
   stream.stop();
   clearInterval(tickTimer);
   clearInterval(statusTimer);
+  clearInterval(statusFileTimer);
   await tick();
   ledger.addCredits(utcDay(), usage.report().creditsUsed - counted); // include the last requests
 
@@ -410,6 +458,7 @@ export async function runScan(cfg: Config, opts: ScanOptions, hooks: ScanHooks =
     console.log(`\nLast passes (up to 10):`);
     for (const p of passes.slice(-10)) console.log(`  ${p}`);
   }
+  writeStatus(true);
   hooks.onEnd?.({ ledger });
   if (ownsLedger) ledger.close();
   return 0;
