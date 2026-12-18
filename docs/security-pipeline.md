@@ -1,20 +1,21 @@
 # Security Pipeline
 
-Every pull request and every push to `main` runs through [`.github/workflows/security.yml`](../.github/workflows/security.yml). One job, the **Security gate**, passes only when all four checks pass. New advisories can appear when the code has not changed, so the pipeline also runs every Monday.
+Every pull request and every push to `main` runs through [`.github/workflows/security.yml`](../.github/workflows/security.yml). One job, the **Security gate**, passes only when all five checks pass. New advisories can appear when the code has not changed, so the pipeline also runs every Monday.
 
 This pipeline turns part of the [threat model](https://github.com/Iamendlesss/the-watchman-threat-model) into checks that run on every change. It covers threats T-21 and T-22, and it guards controls the review confirmed are working.
 
 ```mermaid
 flowchart TB
-    PR["Pull request or push to main"] --> DEP & SEC & CODE & TEST
+    PR["Pull request or push to main"] --> DEP & SEC & CODE & TEST & CRED
 
     DEP["Dependency audit<br/>npm audit"]
     SEC["Secret scan<br/>Gitleaks, full history"]
     CODE["Code scan<br/>Semgrep and custom rules"]
     TEST["Tests and types<br/>vitest and tsc"]
+    CRED["Commit credit<br/>owner-only authorship"]
 
-    DEP & SEC & CODE & TEST --> GATE{"Security gate"}
-    GATE -->|"all four pass"| MERGE["Merge allowed"]
+    DEP & SEC & CODE & TEST & CRED --> GATE{"Security gate"}
+    GATE -->|"all five pass"| MERGE["Merge allowed"]
     GATE -->|"any check fails"| BLOCK["Merge blocked"]
 ```
 
@@ -26,6 +27,7 @@ flowchart TB
 | Secret scan | Any secret anywhere in the history of the change | Nothing |
 | Code scan | High severity (`ERROR`) findings | Lower severities, listed in the Security tab |
 | Tests and types | Any failure | Nothing |
+| Commit credit | Any commit by another author, or with a co-author or "generated with" line | Nothing |
 
 `main` is protected, and the Security gate is a required check for everyone, including the repository owner. All changes go through a pull request, the branch must be up to date before it merges, and force-pushes and branch deletion are blocked.
 
