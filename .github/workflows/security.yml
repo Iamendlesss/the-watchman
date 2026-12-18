@@ -110,10 +110,33 @@ jobs:
       # These tests also guard security controls, such as live mode being refused.
       - run: npm test
 
+  credit:
+    name: Commit credit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Check every commit, not just the latest.
+          persist-credentials: false
+      - name: Only the owner is credited
+        # Every commit must be by the owner, with no co-author or "generated with" line.
+        # No `if:` on this job: the gate needs every job to report success.
+        run: |
+          if git log --no-merges --format='%an%n%B' HEAD | grep -inE 'co-authored-by:|generated with \[?claude|claude\.ai/code'; then
+            echo "A commit credits someone other than the owner. Reword it before merging."
+            exit 1
+          fi
+          others=$(git log --no-merges --format='%an' HEAD | sort -u | grep -vx 'Iamendlesss' || true)
+          if [ -n "$others" ]; then
+            echo "Commits by other authors: $others"
+            exit 1
+          fi
+
   gate:
     name: Security gate
     if: ${{ always() }}
-    needs: [dependencies, secrets, code, tests]
+    needs: [dependencies, secrets, code, tests, credit]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
